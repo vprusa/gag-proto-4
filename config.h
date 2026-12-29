@@ -70,7 +70,7 @@
 // Per-sensor participation in boot-time hardware calibration.
 // Recommended: keep all of these at 0 for normal use; enable only the sensors
 // you are currently calibrating in a controlled still pose.
-#define GAG_MEASURE_HW_OFFSETS_SENSOR_THUMB 0
+#define GAG_MEASURE_HW_OFFSETS_SENSOR_THUMB 1
 #endif
 
 #ifndef GAG_MEASURE_HW_OFFSETS_SENSOR_INDEX

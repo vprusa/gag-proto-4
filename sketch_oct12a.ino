@@ -514,7 +514,7 @@ Vec3 g_sensorAuxMagRaw[SENSOR_COUNT_ALL];
 
 
 static const gag::offsets::HwOffset6 DEFAULT_HW_OFFSETS[SENSOR_COUNT_ALL] = {
-  { -1602, -847, 2079, 47, -26, 24 },     // thumb
+  { 0, 0, 0, 0, 0, 0 },                 // thumb WT901 software bias
   { 1313, -1382, 1813, 142, 21, 20 },     // index
   { -1367, -1257, 1421, 250, 92, 52 },    // middle
   { -3375, -1117, 1537, 182, 28, 23 },    // ring
@@ -1095,6 +1095,20 @@ static bool detectWt901ForSensor(uint8_t sensorIdx) {
   return i2cAddressResponds(wt901AddressForSensor(sensorIdx));
 }
 
+static bool readWt901RawMotionForOffset(uint8_t sensorIdx, gag::offsets::RawImuSample& out) {
+  int16_t accRaw[3] = { 0, 0, 0 };
+  int16_t gyroRaw[3] = { 0, 0, 0 };
+  if (!readWt901Words(sensorIdx, 0x34, 3u, accRaw)) return false;
+  if (!readWt901Words(sensorIdx, 0x37, 3u, gyroRaw)) return false;
+  out.ax = accRaw[0];
+  out.ay = accRaw[1];
+  out.az = accRaw[2];
+  out.gx = gyroRaw[0];
+  out.gy = gyroRaw[1];
+  out.gz = gyroRaw[2];
+  return true;
+}
+
 static bool readWt901Quaternion(uint8_t sensorIdx, gag::Quaternion& qOut) {
   int16_t qRaw[4] = { 0, 0, 0, 0 };
   if (!readWt901Words(sensorIdx, 0x51, 4u, qRaw)) return false;
@@ -1110,9 +1124,10 @@ static bool readWt901Quaternion(uint8_t sensorIdx, gag::Quaternion& qOut) {
 static bool readWt901AccelBody(uint8_t sensorIdx, Vec3& accelBody) {
   int16_t accRaw[3] = { 0, 0, 0 };
   if (!readWt901Words(sensorIdx, 0x34, 3u, accRaw)) return false;
-  accelBody.x = (float)accRaw[0] / 2048.0f;
-  accelBody.y = (float)accRaw[1] / 2048.0f;
-  accelBody.z = (float)accRaw[2] / 2048.0f;
+  const gag::offsets::HwOffset6 hw = g_offsets.hardware(sensorIdx);
+  accelBody.x = (float)(accRaw[0] - hw.ax) / 2048.0f;
+  accelBody.y = (float)(accRaw[1] - hw.ay) / 2048.0f;
+  accelBody.z = (float)(accRaw[2] - hw.az) / 2048.0f;
   return true;
 }
 
@@ -2410,6 +2425,7 @@ static void updateOneIMU(uint8_t idx) {
 // =====================
 static bool readRawSampleForOffset(uint8_t sensorIdx, gag::offsets::RawImuSample& out) {
   if (!isSensorAvailableForOffsetMeasurement(sensorIdx)) return false;
+  if (sensorUsesWt901Backend(sensorIdx)) return readWt901RawMotionForOffset(sensorIdx, out);
   if (sensorIdx == SENSOR_WRIST_GY511) {
     Vec3 a;
     if (!readGY511Accel(a)) return false;
@@ -2451,7 +2467,7 @@ static bool hasConfiguredImuChannel(uint8_t sensorIdx) {
 static bool isSensorAvailableForOffsetMeasurement(uint8_t sensorIdx) {
   if (!isSensorEnabled(sensorIdx)) return false;
   if (sensorIdx == SENSOR_WRIST_GY511) return gy511Ok;
-  if (sensorUsesWt901Backend(sensorIdx)) return false;
+  if (sensorUsesWt901Backend(sensorIdx)) return hasConfiguredImuChannel(sensorIdx);
   return hasConfiguredImuChannel(sensorIdx);
 }
 
@@ -2507,6 +2523,7 @@ static void printHardwareCalibrationStats(uint8_t sensorIdx,
     Serial.println("  no samples captured");
     return;
   }
+  Serial.println(applied ? "  calibrated offsets applied" : "  calibration offsets not applied");
   Serial.printf("  mean={ %d, %d, %d, %d, %d, %d }\n",
                 (int)stats.mean.ax, (int)stats.mean.ay, (int)stats.mean.az,
                 (int)stats.mean.gx, (int)stats.mean.gy, (int)stats.mean.gz);
@@ -2533,6 +2550,22 @@ static void applyCurrentHardwareOffsetsToInitializedSensors() {
     mpu[idx].setYGyroOffset(hw.gy);
     mpu[idx].setZGyroOffset(hw.gz);
   }
+}
+
+static gag::offsets::HwOffset6 computeHardwareOffsetsForSensor(uint8_t sensorIdx,
+                                                               const gag::offsets::SampleStats& stats) {
+  if (sensorUsesWt901Backend(sensorIdx)) {
+    gag::offsets::HwOffset6 out;
+    if (!stats.valid || stats.count == 0) return out;
+    out.ax = stats.mean.ax;
+    out.ay = stats.mean.ay;
+    out.az = (int16_t)(stats.mean.az - 2048);
+    out.gx = stats.mean.gx;
+    out.gy = stats.mean.gy;
+    out.gz = stats.mean.gz;
+    return out;
+  }
+  return gag::offsets::computeHardwareOffsetsFromStablePose(stats);
 }
 
 static void measureHardwareOffsetsAtBoot() {
@@ -2568,7 +2601,7 @@ static void measureHardwareOffsetsAtBoot() {
     const gag::offsets::SampleStats stats = acc.stats();
     const bool stable = acc.isStable(cfg);
     const gag::offsets::HwOffset6 previousHw = g_offsets.hardware(s);
-    const gag::offsets::HwOffset6 proposedHw = gag::offsets::computeHardwareOffsetsFromStablePose(stats);
+    const gag::offsets::HwOffset6 proposedHw = computeHardwareOffsetsForSensor(s, stats);
     bool applied = false;
     gag::offsets::HwOffset6 hw = previousHw;
     if (stats.valid && (stable || GAG_HW_CALIBRATION_APPLY_UNSTABLE)) {
